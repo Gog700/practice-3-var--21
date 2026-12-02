@@ -1,84 +1,250 @@
-import os
+import re
+from pathlib import Path
+
+
+MIN_OPERAND = 0
+
+
+class AssemblerError(ValueError):
+    pass
+
 
 SPECS = {
     "load_const": {
-        "A": 14, "size": 5, "max_b": (1 << 22) - 1, "max_c": (1 << 7) - 1,
-        "shift_b": 4, "shift_c": 26
+        "A": 14,
+        "size": 5,
+        "max_b": (1 << 22) - 1,
+        "max_c": (1 << 7) - 1,
+        "shift_b": 4,
+        "shift_c": 26,
     },
     "read": {
-        "A": 0, "size": 3, "max_b": (1 << 7) - 1, "max_c": (1 << 7) - 1,
-        "shift_b": 4, "shift_c": 11
+        "A": 0,
+        "size": 3,
+        "max_b": (1 << 7) - 1,
+        "max_c": (1 << 7) - 1,
+        "shift_b": 4,
+        "shift_c": 11,
     },
     "write": {
-        "A": 4, "size": 5, "max_b": (1 << 7) - 1, "max_c": (1 << 25) - 1,
-        "shift_b": 4, "shift_c": 11
+        "A": 4,
+        "size": 5,
+        "max_b": (1 << 7) - 1,
+        "max_c": (1 << 25) - 1,
+        "shift_b": 4,
+        "shift_c": 11,
     },
     "sqrt": {
-        "A": 9, "size": 3, "max_b": (1 << 7) - 1, "max_c": (1 << 7) - 1,
-        "shift_b": 4, "shift_c": 11
-    }
+        "A": 9,
+        "size": 3,
+        "max_b": (1 << 7) - 1,
+        "max_c": (1 << 7) - 1,
+        "shift_b": 4,
+        "shift_c": 11,
+    },
 }
 
+_COMMAND_PATTERN = re.compile(
+    r"-\s+name:\s*([A-Za-z_][A-Za-z0-9_]*)\s*"
+)
+_FIELD_PATTERN = re.compile(r"(b|c):\s*(-?\d+)\s*")
 
-def parse_yaml(filepath: str) -> list:
-    commands = []
+
+def _parse_yaml_line(
+    raw_line: str,
+    line_number: int,
+    current: dict[str, int | str] | None,
+    commands: list[dict[str, int | str]],
+) -> dict[str, int | str] | None:
+    line = raw_line.split("#", maxsplit=1)[0].strip()
+
+    if not line:
+        return current
+
+    command_match = _COMMAND_PATTERN.fullmatch(line)
+
+    if command_match:
+        if current is not None:
+            commands.append(current)
+
+        return {"name": command_match.group(1)}
+
+    field_match = _FIELD_PATTERN.fullmatch(line)
+
+    if field_match:
+        if current is None:
+            raise AssemblerError(
+                f"Строка {line_number}: поле указано до команды"
+            )
+
+        field_name = field_match.group(1)
+
+        if field_name in current:
+            raise AssemblerError(
+                f"Строка {line_number}: поле '{field_name}' повторяется"
+            )
+
+        current[field_name] = int(field_match.group(2))
+        return current
+
+    message = f"Строка {line_number}: некорректная запись"
+    raise AssemblerError(f"{message}: {raw_line.strip()}")
+
+
+def parse_yaml(filepath: str | Path) -> list[dict[str, int | str]]:
+    path = Path(filepath)
+
+    if not path.is_file():
+        raise FileNotFoundError(f"Файл не найден: {path}")
+
+    commands: list[dict[str, int | str]] = []
     current = None
-    
-    if not os.path.exists(filepath):
-        raise FileNotFoundError(f"Файл не найден: {filepath}")
-        
-    with open(filepath, "r", encoding="utf-8") as f:
-        for line in f:
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-            if line.startswith("- name:"):
-                if current:
-                    commands.append(current)
-                name = line.split(":", 1)[1].strip()
-                current = {"name": name}
-            elif line.startswith("b:"):
-                current["b"] = int(line.split(":", 1)[1].strip())
-            elif line.startswith("c:"):
-                current["c"] = int(line.split(":", 1)[1].strip())
-                
-    if current:
+    lines = path.read_text(encoding="utf-8").splitlines()
+
+    for line_number, raw_line in enumerate(lines, start=1):
+        current = _parse_yaml_line(
+            raw_line, line_number, current, commands
+        )
+
+    if current is not None:
         commands.append(current)
+
+    if not commands:
+        raise AssemblerError("Входной файл не содержит команд")
+
     return commands
 
 
-def translate_to_ir(commands: list) -> list:
-    ir = []
-    for cmd in commands:
-        name = cmd["name"]
-        if name not in SPECS:
-            raise ValueError(f"Неизвестная команда: {name}")
-            
-        spec = SPECS[name]
-        b = cmd.get("b", 0)
-        c = cmd.get("c", 0)
-        
-        if b < 0 or b > spec["max_b"]:
-            raise ValueError(f"Поле B выходит за границы для {name}")
-        if c < 0 or c > spec["max_c"]:
-            raise ValueError(f"Поле C выходит за границы для {name}")
-            
-        ir.append({
-            "name": name,
-            "A": spec["A"],
-            "B": b,
-            "C": c,
-            "size": spec["size"],
-            "shift_b": spec["shift_b"],
-            "shift_c": spec["shift_c"]
-        })
-    return ir
+def _validate_operand(
+    command_name: str,
+    field_name: str,
+    value: object,
+    maximum: int,
+) -> int:
+    if type(value) is not int:
+        raise AssemblerError(
+            f"Команда '{command_name}': поле {field_name} "
+            f"должно быть целым"
+        )
+
+    if value < MIN_OPERAND or value > maximum:
+        raise AssemblerError(
+            f"Команда '{command_name}': поле {field_name} должно быть "
+            f"в диапазоне от {MIN_OPERAND} до {maximum}"
+        )
+
+    return value
 
 
-def ir_to_bytes(ir_cmd: dict) -> bytes:
-    val = (
-        ir_cmd["A"] | 
-        (ir_cmd["B"] << ir_cmd["shift_b"]) | 
-        (ir_cmd["C"] << ir_cmd["shift_c"])
+def _translate_command(
+    command: dict[str, object],
+    number: int,
+) -> dict[str, int | str]:
+    name = command.get("name")
+
+    if not isinstance(name, str) or name not in SPECS:
+        raise AssemblerError(
+            f"Команда {number}: неизвестная команда {name!r}"
+        )
+
+    unknown_fields = set(command) - {"name", "b", "c"}
+
+    if unknown_fields:
+        fields = ", ".join(sorted(str(item) for item in unknown_fields))
+        raise AssemblerError(
+            f"Команда '{name}': неизвестные поля: {fields}"
+        )
+
+    missing_fields = {"b", "c"} - set(command)
+
+    if missing_fields:
+        fields = ", ".join(sorted(missing_fields))
+        raise AssemblerError(
+            f"Команда '{name}': отсутствуют обязательные поля: {fields}"
+        )
+
+    spec = SPECS[name]
+
+    operand_b = _validate_operand(
+        name, "B", command["b"], spec["max_b"]
     )
-    return val.to_bytes(ir_cmd["size"], byteorder="little")
+    operand_c = _validate_operand(
+        name, "C", command["c"], spec["max_c"]
+    )
+
+    return {
+        "name": name,
+        "A": spec["A"],
+        "B": operand_b,
+        "C": operand_c,
+        "size": spec["size"],
+        "shift_b": spec["shift_b"],
+        "shift_c": spec["shift_c"],
+    }
+
+
+def translate_to_ir(
+    commands: list[dict[str, object]],
+) -> list[dict[str, int | str]]:
+    if not isinstance(commands, list) or not commands:
+        raise AssemblerError("Список команд пуст или имеет неверный тип")
+
+    intermediate = []
+
+    for number, command in enumerate(commands, start=1):
+        if not isinstance(command, dict):
+            raise AssemblerError(
+                f"Команда {number} должна быть объектом"
+            )
+
+        intermediate.append(_translate_command(command, number))
+
+    return intermediate
+
+
+def ir_to_bytes(ir_command: dict[str, object]) -> bytes:
+    if not isinstance(ir_command, dict):
+        raise AssemblerError(
+            "Промежуточная команда должна быть объектом"
+        )
+
+    name = ir_command.get("name")
+
+    if not isinstance(name, str) or name not in SPECS:
+        raise AssemblerError(
+            f"Неизвестная команда в IR: {name!r}"
+        )
+
+    spec = SPECS[name]
+
+    expected_values = {
+        "A": spec["A"],
+        "size": spec["size"],
+        "shift_b": spec["shift_b"],
+        "shift_c": spec["shift_c"],
+    }
+
+    for field_name, expected in expected_values.items():
+        if ir_command.get(field_name) != expected:
+            raise AssemblerError(
+                f"Команда '{name}': некорректное значение "
+                f"поля {field_name}"
+            )
+
+    operand_b = _validate_operand(
+        name, "B", ir_command.get("B"), spec["max_b"]
+    )
+    operand_c = _validate_operand(
+        name, "C", ir_command.get("C"), spec["max_c"]
+    )
+
+    machine_value = (
+        spec["A"]
+        | (operand_b << spec["shift_b"])
+        | (operand_c << spec["shift_c"])
+    )
+
+    return machine_value.to_bytes(
+        spec["size"],
+        byteorder="little",
+    )
